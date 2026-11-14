@@ -65,6 +65,7 @@ class Variant extends Data.Class<{
   readonly position: number;
   readonly text: string;
   readonly input: Option.Option<Input>;
+  readonly covered: ReadonlyArray<number>;
   readonly window: ReadonlyArray<number>;
 }> {}
 
@@ -74,7 +75,7 @@ const variant_of = (vocabulary: Vocabulary, content: string, misspelling: Misspe
   const end = misspelling.token.start + text.length;
   const covered = tokens.flatMap((token, index) => (token.end > misspelling.token.start && token.start < end ? [index] : []));
   const window = covered.length === 0 ? [] : tokens.map((_, index) => index).slice(Math.max(0, covered[0]! - 1), covered[covered.length - 1]! + 2);
-  return new Variant({ misspelling, position, text, input: encode_sentence(vocabulary, tokens), window });
+  return new Variant({ misspelling, position, text, input: encode_sentence(vocabulary, tokens), covered, window });
 };
 
 const rank = <E>(
@@ -92,22 +93,24 @@ const rank = <E>(
   const runnable = variants.flatMap((variant) => Option.toArray(Option.map(variant.input, (input) => ({ variant, input }))));
   return (runnable.length === 0 ? Effect.succeed([]) : run(runnable.map((entry) => entry.input.ids))).pipe(
     Effect.map((outputs) => {
+      const error_over = (index: number, input: Input, words: ReadonlyArray<number>) =>
+        Math.max(0, ...words.map((word) => outputs[index]!.errors[input.firsts[word + 1]!] ?? 0));
       const fits = new Map(
         runnable.map((entry, index) => [
           entry.variant,
-          Math.max(0, ...entry.variant.window.map((word) => outputs[index]!.errors[entry.input.firsts[word + 1]!] ?? 0)),
+          { window: error_over(index, entry.input, entry.variant.window), own: error_over(index, entry.input, entry.variant.covered) },
         ]),
       );
       return misspellings.map((misspelling) => {
         const own = variants.filter((variant) => variant.misspelling === misspelling);
-        const original = fits.get(own[0]!) ?? 1;
+        const original = fits.get(own[0]!)?.own ?? 1;
         const scored = own.slice(1).map((variant) => {
-          const fit = fits.get(variant) ?? 0;
+          const fit = fits.get(variant) ?? { window: 0, own: 0 };
           return {
             candidate: variant.text,
-            fit,
+            fit: fit.own,
             score:
-              fit +
+              fit.window +
               rank_penalty * variant.position -
               gate.commonness * dictionary.commonness(variant.text) +
               gate.typo * dictionary.cost(misspelling.token.text, variant.text),
